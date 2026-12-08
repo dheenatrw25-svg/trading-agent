@@ -2,6 +2,7 @@ import json
 import datetime
 import email.utils
 import math
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -13,7 +14,7 @@ import yfinance as yf
 import mplfinance as mpf
 from PIL import Image
 from google.genai import types
-from . import gemini_utils
+from . import chart_engine, data_engine, gemini_utils
 from .paths import ASSETS_DIR
 from .prediction_logs import (
     BTC_FORECAST_FIELDS,
@@ -344,16 +345,193 @@ def calculate_metrics(df_micro: pd.DataFrame, df_macro: pd.DataFrame) -> dict:
 # ==========================================
 # 3. AI MARKET FORECASTER (The Brain)
 # ==========================================
-def predict_next_2_hours(image_path: str, metrics: dict, ticker: str) -> dict:
+def _is_finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _without_none_values(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            key: _without_none_values(item)
+            for key, item in value.items()
+            if item is not None
+        }
+    if isinstance(value, list):
+        return [_without_none_values(item) for item in value if item is not None]
+    return value
+
+
+def _validate_2h_market_feeds(
+    macro_context: dict,
+    derivatives_data: dict,
+    order_book: dict,
+    volume_profile: dict,
+) -> None:
+    required_numbers = (
+        (macro_context, "dxy_latest_close", "DXY latest close"),
+        (macro_context, "dxy_daily_change_pct", "DXY daily change"),
+        (derivatives_data, "open_interest", "current open interest"),
+        (derivatives_data, "current_funding_rate", "current funding rate"),
+        (derivatives_data, "open_interest_change_pct", "open-interest change"),
+        (derivatives_data, "taker_buy_volume_btc", "taker buy volume"),
+        (derivatives_data, "taker_sell_volume_btc", "taker sell volume"),
+        (derivatives_data, "net_taker_volume_btc", "net taker volume"),
+        (volume_profile, "poc_price", "volume-profile point of control"),
+        (volume_profile, "value_area_high", "volume-profile value-area high"),
+        (volume_profile, "value_area_low", "volume-profile value-area low"),
+    )
+    missing = [
+        label
+        for context, key, label in required_numbers
+        if not _is_finite_number(context.get(key))
+    ]
+
+    if derivatives_data.get("open_interest_trend") not in {
+        "rising",
+        "falling",
+        "stagnant",
+    }:
+        missing.append("historical open-interest trend")
+    if derivatives_data.get("taker_pressure_status") in {
+        None,
+        "Unavailable",
+        "UNAVAILABLE",
+    }:
+        missing.append("taker pressure status")
+
+    for wall_name in ("largest_buy_wall", "largest_sell_wall"):
+        wall = order_book.get(wall_name)
+        if not isinstance(wall, dict) or not all(
+            _is_finite_number(wall.get(key))
+            for key in ("price_usd", "notional_usd")
+        ):
+            missing.append(wall_name.replace("_", " "))
+
+    if missing:
+        raise ValueError(
+            "2-hour forecast market context is incomplete; missing real values for: "
+            + ", ".join(missing)
+        )
+
+
+def build_2h_prompt_payload(
+    metrics: dict,
+    derivatives_data: dict,
+    ticker: str,
+    playbook: str,
+    *,
+    macro_context: dict,
+    order_book: dict,
+    volume_profile: dict,
+) -> dict:
+    _validate_2h_market_feeds(
+        macro_context,
+        derivatives_data,
+        order_book,
+        volume_profile,
+    )
+
+    model_derivatives = _without_none_values(derivatives_data)
+    dxy_change = macro_context["dxy_daily_change_pct"]
+    prompt_payload = {
+        "current_price": metrics["current_price"],
+        "technical_indicators": {
+            "ema_trend": metrics.get("macro_trend"),
+            "rsi_15m": metrics.get("rsi_15m"),
+            "atr_15m": metrics.get("atr_15m"),
+            "recent_swing_high": metrics.get("recent_swing_high"),
+            "recent_swing_low": metrics.get("recent_swing_low"),
+            "dxy_macro_trend": f"{dxy_change:+.2f}%",
+        },
+        "institutional_order_flow": {
+            "derivatives": model_derivatives,
+            "order_book_walls": order_book,
+        },
+    }
+    supporting_context = {
+        "price_action": metrics,
+        "macro": macro_context,
+        "derivatives": model_derivatives,
+        "order_book": order_book,
+        "volume_profile": volume_profile,
+    }
+
+    from .evaluator import retrieve_past_lessons
+
+    regime_context = json.dumps(
+        supporting_context,
+        sort_keys=True,
+        allow_nan=False,
+    )
+    past_lessons = retrieve_past_lessons(
+        regime_context,
+        forecast_horizon_hours=2,
+    )
+    if not isinstance(past_lessons, str) or not past_lessons.strip():
+        raise ValueError("Matching 2-hour historical lessons could not be loaded.")
+
+    order_flow_context = (
+        "[ORDER FLOW & DERIVATIVES CONTEXT]\n"
+        + json.dumps(
+            prompt_payload["institutional_order_flow"],
+            indent=2,
+            allow_nan=False,
+        )
+    )
+    supporting_data = (
+        "[SUPPORTING MARKET DETAILS]\n"
+        + json.dumps(supporting_context, indent=2, allow_nan=False)
+    )
+    return {
+        "master_playbook": playbook,
+        "market_payload": prompt_payload,
+        "supporting_context": supporting_context,
+        "historical_lessons": past_lessons,
+        "order_flow_context": order_flow_context,
+        "user_prompt": f"""
+    Asset: {ticker}
+    Exact Market Payload:
+    {json.dumps(prompt_payload, indent=2, allow_nan=False)}
+    {order_flow_context}
+    {supporting_data}
+    Examine the dual chart image and all supplied market data. Assess DXY, funding,
+    open interest, order-book walls, taker buying/selling pressure, and volume profile
+    alongside price action. Follow the master playbook and matching 2-hour lessons.
+    Forecast whether the BTC close at the exact expiration timestamp will be above or
+    below the prediction-time price.
+    """,
+    }
+
+
+def predict_next_2_hours(
+    image_path: str,
+    metrics: dict,
+    ticker: str,
+    derivatives_data: dict,
+    macro_context: dict,
+    order_book: dict,
+    volume_profile: dict,
+    prompt_payload: dict | None = None,
+) -> dict:
     client = gemini_utils.create_client()
     chart_image = Image.open(image_path)
 
-    from .evaluator import retrieve_past_lessons
     from .pro_strategist import load_playbook
 
-    playbook = load_playbook()
-    regime = str(metrics.get("macro_trend", "BTC market"))
-    past_lessons = retrieve_past_lessons(regime, forecast_horizon_hours=2)
+    if prompt_payload is None:
+        prompt_payload = build_2h_prompt_payload(
+            metrics,
+            derivatives_data,
+            ticker,
+            load_playbook(),
+            macro_context=macro_context,
+            order_book=order_book,
+            volume_profile=volume_profile,
+        )
     system_prompt = """
     You are an expert market analyst specializing in short-term price action forecasting.
     Do NOT recommend buying or selling. Make a binary directional forecast for BTC at
@@ -365,6 +543,9 @@ def predict_next_2_hours(image_path: str, metrics: dict, ticker: str) -> dict:
     1. Top Chart (1H Macro Trend) vs Bottom Chart (15m Micro Structure).
     2. Key support and resistance zones (recent swing highs and lows).
     3. Momentum and volatility using the provided RSI and ATR numbers.
+    4. DXY, funding, open interest, order-book walls, taker pressure, and volume profile.
+       Treat walls as a timestamped snapshot and taker pressure as a short-term flow
+       proxy; do not infer missing values or treat either as guaranteed price support.
 
     Expected 2H range constraints:
     - The total range width (high minus low) MUST NOT exceed $450.
@@ -390,20 +571,14 @@ def predict_next_2_hours(image_path: str, metrics: dict, ticker: str) -> dict:
     }
     """
 
-    user_prompt = f"""
-    Asset: {ticker}
-    Exact Market Metrics: {json.dumps(metrics, indent=2)}
-    Examine the dual chart image and metrics. Follow the master playbook and its
-    2-hour lessons. Forecast whether the BTC close at the exact expiration timestamp
-    will be above or below the prediction-time price.
-    """
+    user_prompt = prompt_payload["user_prompt"]
 
     response = gemini_utils.generate_content_with_retry(
         client,
         model=gemini_utils.GEMINI_MODEL,
         contents=[
-            f"2-hour master playbook:\n{playbook}",
-            f"Relevant 2-hour historical lessons:\n{past_lessons}",
+            f"2-hour master playbook:\n{prompt_payload['master_playbook']}",
+            f"Relevant 2-hour historical lessons:\n{prompt_payload['historical_lessons']}",
             chart_image,
             user_prompt,
         ],
@@ -490,9 +665,15 @@ def log_prediction(
     return record
 
 
-def run_predictor(ticker: str = "BTC-USD") -> dict:
-    print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 1. Generating charts for {ticker}...")
-    df_macro, df_micro, chart_path = generate_dual_chart(ticker)
+def run_predictor(ticker: str = "BTC-USD", dry_run: bool = False) -> dict:
+    action = "Preparing 2H prompt data" if dry_run else "Generating charts"
+    print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 1. {action} for {ticker}...")
+    if dry_run:
+        df_macro = download_clean_df(ticker, interval="1h", period="10d").tail(50)
+        df_micro = download_clean_df(ticker, interval="15m", period="3d").tail(60)
+        chart_path = None
+    else:
+        df_macro, df_micro, chart_path = generate_dual_chart(ticker)
 
     print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 2. Calculating market metrics...")
     metrics = calculate_metrics(df_micro, df_macro)
@@ -501,8 +682,59 @@ def run_predictor(ticker: str = "BTC-USD") -> dict:
     metrics["btc_price_at_prediction"] = live_price
     metrics["execution_timestamp"] = execution_timestamp.isoformat()
 
+    macro_context = data_engine.fetch_macro_context()
+    derivatives_data = data_engine.fetch_2h_order_flow_context(df_micro, live_price)
+    order_book = data_engine.fetch_order_book_walls()
+    volume_profile = chart_engine.calculate_volume_profile(df_micro)
+    metrics.update(
+        {
+            "bull_trap_sweep": derivatives_data["bull_trap_sweep"],
+            "bear_trap_sweep": derivatives_data["bear_trap_sweep"],
+        }
+    )
+
+    from .pro_strategist import load_playbook
+
+    prompt_payload = build_2h_prompt_payload(
+        metrics,
+        derivatives_data,
+        ticker,
+        load_playbook(),
+        macro_context=macro_context,
+        order_book=order_book,
+        volume_profile=volume_profile,
+    )
+    if dry_run:
+        print("[PROMPT] 2H dry-run payload:")
+        print(
+            json.dumps(
+                {
+                    "market_payload": prompt_payload["market_payload"],
+                    "supporting_context": prompt_payload["supporting_context"],
+                    "historical_lessons": prompt_payload["historical_lessons"],
+                    "master_playbook": prompt_payload["master_playbook"],
+                },
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        return {
+            "dry_run": True,
+            "metrics": metrics,
+            "prompt_payload": prompt_payload,
+        }
+
     print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 3. Asking Gemini for 2-hour prediction...")
-    prediction = predict_next_2_hours(chart_path, metrics, ticker)
+    prediction = predict_next_2_hours(
+        chart_path,
+        metrics,
+        ticker,
+        derivatives_data,
+        macro_context,
+        order_book,
+        volume_profile,
+        prompt_payload=prompt_payload,
+    )
     prediction = validate_prediction(prediction, metrics)
 
     print("\n================ 2-HOUR MARKET FORECAST ================")
@@ -524,4 +756,6 @@ def run_predictor(ticker: str = "BTC-USD") -> dict:
     return record
 
 if __name__ == "__main__":
-    run_predictor("BTC-USD")
+    if len(sys.argv) > 1 and sys.argv[1:] != ["--dry-run"]:
+        raise SystemExit("Usage: python -m src.market_predictor [--dry-run]")
+    run_predictor("BTC-USD", dry_run=sys.argv[1:] == ["--dry-run"])

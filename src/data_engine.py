@@ -276,6 +276,137 @@ def _fetch_open_interest_trend(symbol: str) -> dict[str, Any]:
     return result
 
 
+def _fetch_open_interest_change(symbol: str, period: str) -> tuple[float | None, str]:
+    try:
+        response = requests.get(
+            f"{BINANCE_FUTURES_BASE_URL}/futures/data/openInterestHist",
+            params={"symbol": symbol, "period": period, "limit": 2},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        history = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        return None, f"Binance {period} open-interest data unavailable: {exc}"
+
+    if not isinstance(history, list) or len(history) < 2:
+        return None, f"Binance returned fewer than two {period} open-interest observations."
+    try:
+        observations = sorted(
+            (int(record["timestamp"]), float(record["sumOpenInterest"]))
+            for record in history
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, f"Binance {period} open-interest data had an invalid shape: {exc}"
+
+    previous_timestamp, previous_value = observations[-2]
+    latest_timestamp, latest_value = observations[-1]
+    period_ms = pd.Timedelta(period).total_seconds() * 1000
+    now_ms = pd.Timestamp.now(tz="UTC").timestamp() * 1000
+    if (
+        not math.isfinite(previous_value)
+        or not math.isfinite(latest_value)
+        or previous_value <= 0
+        or latest_value <= 0
+        or latest_timestamp <= previous_timestamp
+        or latest_timestamp > now_ms + 60_000
+        or now_ms - latest_timestamp > period_ms * 2 + 5 * 60_000
+    ):
+        return None, f"Binance {period} open-interest observations are invalid or stale."
+    return ((latest_value - previous_value) / previous_value) * 100, ""
+
+
+def _fetch_market_position_ratio(
+    endpoint: str,
+    symbol: str,
+    period: str,
+    field: str,
+    label: str,
+) -> tuple[float | None, str]:
+    try:
+        response = requests.get(
+            f"{BINANCE_FUTURES_BASE_URL}/futures/data/{endpoint}",
+            params={"symbol": symbol, "period": period, "limit": 1},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        history = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        return None, f"Binance {label} data unavailable: {exc}"
+
+    if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
+        return None, f"Binance returned no valid {label} observation."
+    try:
+        value = float(history[-1][field])
+        timestamp = int(history[-1]["timestamp"])
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, f"Binance {label} data had an invalid shape: {exc}"
+    if not math.isfinite(value) or value <= 0:
+        return None, f"Binance returned an invalid {label} value."
+    period_ms = pd.Timedelta(period).total_seconds() * 1000
+    now_ms = pd.Timestamp.now(tz="UTC").timestamp() * 1000
+    if (
+        timestamp > now_ms + 60_000
+        or now_ms - timestamp > period_ms * 2 + 5 * 60_000
+    ):
+        return None, f"Binance {label} observation is stale or future-dated."
+    return value, ""
+
+
+def _fetch_2h_derivatives_metrics(symbol: str) -> dict[str, Any]:
+    oi_15m, oi_15m_reason = _fetch_open_interest_change(symbol, "15m")
+    oi_1h, oi_1h_reason = _fetch_open_interest_change(symbol, "1h")
+    long_short_ratio, crowd_reason = _fetch_market_position_ratio(
+        "topLongShortAccountRatio",
+        symbol,
+        "15m",
+        "longShortRatio",
+        "top-account long/short ratio",
+    )
+    taker_ratio_15m, taker_15m_reason = _fetch_market_position_ratio(
+        "takerlongshortRatio",
+        symbol,
+        "15m",
+        "buySellRatio",
+        "15-minute taker buy/sell ratio",
+    )
+    taker_ratio_1h, taker_1h_reason = _fetch_market_position_ratio(
+        "takerlongshortRatio",
+        symbol,
+        "1h",
+        "buySellRatio",
+        "1-hour taker buy/sell ratio",
+    )
+    if taker_ratio_15m is None:
+        taker_status = "UNAVAILABLE"
+    elif taker_ratio_15m > 1.15:
+        taker_status = "AGGRESSIVE_BUYING"
+    elif taker_ratio_15m < 0.85:
+        taker_status = "AGGRESSIVE_SELLING"
+    else:
+        taker_status = "NEUTRAL"
+
+    reasons = [
+        reason
+        for reason in (
+            oi_15m_reason,
+            oi_1h_reason,
+            crowd_reason,
+            taker_15m_reason,
+            taker_1h_reason,
+        )
+        if reason
+    ]
+    return {
+        "oi_change_15m_pct": oi_15m,
+        "oi_change_1h_pct": oi_1h,
+        "long_short_account_ratio": long_short_ratio,
+        "taker_buy_sell_ratio_15m": taker_ratio_15m,
+        "taker_buy_sell_ratio_1h": taker_ratio_1h,
+        "taker_aggression_flag": taker_status,
+        "derivatives_data_notes": reasons,
+    }
+
+
 def fetch_order_book_walls(symbol: str = "BTCUSDT") -> dict[str, Any]:
     try:
         response = requests.get(
@@ -406,6 +537,78 @@ def fetch_order_book_walls(symbol: str = "BTCUSDT") -> dict[str, Any]:
             "cannot extend beyond the prices actually returned. A single snapshot "
             "cannot establish persistence or identify spoofing."
         ),
+    }
+
+
+def fetch_order_book_imbalance(
+    live_spot_price: float,
+    symbol: str = "BTCUSDT",
+    radius_pct: float = 0.02,
+) -> dict[str, Any]:
+    if (
+        not math.isfinite(live_spot_price)
+        or live_spot_price <= 0
+        or not math.isfinite(radius_pct)
+        or not 0 < radius_pct <= 0.02
+    ):
+        raise ValueError("Spot price and order-book radius must be positive and valid.")
+    try:
+        response = requests.get(
+            f"{BINANCE_FUTURES_BASE_URL}/fapi/v1/depth",
+            params={"symbol": symbol, "limit": 1000},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        order_book = response.json()
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Binance order-book imbalance request failed: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError("Binance returned invalid order-book imbalance JSON.") from exc
+
+    if not isinstance(order_book, dict):
+        raise RuntimeError("Binance returned an invalid order-book imbalance response.")
+
+    def volume_within_radius(side: str) -> float:
+        levels = order_book.get(side)
+        if not isinstance(levels, list):
+            raise RuntimeError(f"Binance returned invalid {side} levels.")
+        lower = live_spot_price * (1 - radius_pct)
+        upper = live_spot_price * (1 + radius_pct)
+        total = 0.0
+        for level in levels:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                raise RuntimeError(f"Binance returned a malformed {side} level.")
+            try:
+                price, quantity = float(level[0]), float(level[1])
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(f"Binance returned a non-numeric {side} level.") from exc
+            if (
+                not math.isfinite(price)
+                or not math.isfinite(quantity)
+                or price <= 0
+                or quantity < 0
+            ):
+                raise RuntimeError(f"Binance returned an invalid {side} level.")
+            if lower <= price <= upper and (
+                (side == "bids" and price <= live_spot_price)
+                or (side == "asks" and price >= live_spot_price)
+            ):
+                total += quantity
+        return total
+
+    bid_volume = volume_within_radius("bids")
+    ask_volume = volume_within_radius("asks")
+    if bid_volume <= 0 or ask_volume <= 0:
+        raise RuntimeError(
+            "Binance returned no positive bid or ask volume within the order-book radius."
+        )
+    ratio = bid_volume / ask_volume
+    return {
+        "bid_volume_within_radius_btc": bid_volume,
+        "ask_volume_within_radius_btc": ask_volume,
+        "bid_ask_imbalance_ratio": ratio,
+        "nearest_liquidity_magnet": "BELOW" if bid_volume >= ask_volume else "ABOVE",
+        "order_book_radius_pct": radius_pct * 100,
     }
 
 
@@ -580,10 +783,49 @@ def fetch_derivatives_data(symbol: str = "BTCUSDT") -> dict[str, Any]:
         "symbol": symbol,
         "open_interest": open_interest,
         "funding_rate": funding_rate,
+        "current_funding_rate": funding_rate,
         "annualized_funding_rate_pct": annualized_funding_rate_pct,
         **_fetch_open_interest_trend(symbol),
         **_fetch_taker_pressure(symbol),
+        **_fetch_2h_derivatives_metrics(symbol),
     }
+
+
+def _calculate_trap_sweeps(spot_15m: pd.DataFrame) -> dict[str, bool]:
+    required_columns = {"High", "Low", "Close"}
+    if not required_columns.issubset(spot_15m.columns) or len(spot_15m) < 17:
+        raise ValueError(
+            "At least 17 completed 15-minute candles with High, Low, and Close "
+            "are required to calculate 4-hour trap sweeps."
+        )
+    latest = spot_15m.iloc[-1]
+    previous_four_hours = spot_15m.iloc[-17:-1]
+    resistance = float(previous_four_hours["High"].max())
+    support = float(previous_four_hours["Low"].min())
+    latest_high = float(latest["High"])
+    latest_low = float(latest["Low"])
+    latest_close = float(latest["Close"])
+    values = (resistance, support, latest_high, latest_low, latest_close)
+    if any(not math.isfinite(value) or value <= 0 for value in values):
+        raise ValueError("15-minute candle values for trap sweeps must be valid prices.")
+    return {
+        "bull_trap_sweep": latest_high > resistance and latest_close < resistance,
+        "bear_trap_sweep": latest_low < support and latest_close > support,
+    }
+
+
+def fetch_2h_order_flow_context(
+    spot_15m: pd.DataFrame,
+    live_spot_price: float,
+    symbol: str = "BTCUSDT",
+) -> dict[str, Any]:
+    """Fetch derivatives and order-flow metrics used by the 2-hour forecast."""
+    derivatives = fetch_derivatives_data(symbol)
+    order_book = fetch_order_book_imbalance(live_spot_price, symbol)
+    derivatives["current_funding_rate"] = derivatives["funding_rate"]
+    derivatives.update(order_book)
+    derivatives.update(_calculate_trap_sweeps(spot_15m))
+    return derivatives
 
 
 def _build_price_action_context(

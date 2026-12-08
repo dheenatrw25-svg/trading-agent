@@ -66,10 +66,14 @@ python -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 .\venv\Scripts\python.exe -m uvicorn src.app:app --reload
 .\venv\Scripts\python.exe -m src.auto_run
+.\venv\Scripts\python.exe -m src.market_predictor --dry-run
 .\venv\Scripts\python.exe -m src.market_predictor
 .\venv\Scripts\python.exe -m src.trading_agent
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+The 2-hour dry run fetches live public market data and prints the prompt context
+without calling Gemini or recording a forecast.
 
 ### Polymarket paper trading
 
